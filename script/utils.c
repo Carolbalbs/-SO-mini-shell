@@ -1,104 +1,171 @@
 #include "index.h"
+#include <pwd.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <sys/stat.h>
 
+const char *cor(FILE *saida, const char *codigo) {
+    const char *sem_cor = getenv("NO_COLOR");
 
-
-//WRAPPERS
-
-void ObterDiretorioAtual(char *buf, size_t tamanho) {
-    if (NULL == getcwd(buf, tamanho))
-        perror(VERMELHO"erro em getcwd"RST); 
+    if ((sem_cor && *sem_cor) || !isatty(fileno(saida)))
+        return "";
+    return codigo;
 }
 
-void *AlocarMemoria(size_t tamanho) {
-    void *ptr;
+/* Todo erro sai em stderr, começando pela palavra reservada. */
+void Erro(const char *formato, ...) {
+    va_list lista;
 
-    if (tamanho == 0)
-        return(NULL);
-    ptr = malloc(tamanho);
-    if (!ptr) {
-        perror(VERMELHO"erro na alocação"RST);
-        exit(EXIT_FAILURE);
+    fflush(stdout);
+    fprintf(stderr, "%s" PALAVRA ":%s ", cor(stderr, VERMELHO), cor(stderr, RST));
+    va_start(lista, formato);
+    vfprintf(stderr, formato, lista);
+    va_end(lista);
+    fputc('\n', stderr);
+}
+
+//PASTAS
+
+bool ObterDiretorioAtual(char *buf, size_t tamanho) {
+    return getcwd(buf, tamanho) != NULL;
+}
+
+const char *PastaPessoal(void) {
+    const char *casa = getenv("HOME");
+    struct passwd *conta;
+
+    if (casa && *casa)
+        return casa;
+    conta = getpwuid(getuid());
+    return conta ? conta->pw_dir : NULL;
+}
+
+/* Troca o ~ do começo pela pasta pessoal. Quem chama libera o resultado. */
+char *ExpandirTil(const char *caminho) {
+    const char *casa = PastaPessoal();
+    char *novo;
+
+    if (caminho[0] != '~' || (caminho[1] && caminho[1] != '/') || !casa)
+        casa = "";
+    else
+        caminho++;
+    novo = AlocarMemoria(strlen(casa) + strlen(caminho) + 1);
+    strcpy(novo, casa);
+    strcat(novo, caminho);
+    return novo;
+}
+
+int MudarDiretorio(const char *caminho) {
+    if (chdir(caminho) == 0)
+        return 0;
+    switch (errno) {
+        case ENOENT:
+            Erro("a pasta “%s” não existe.", caminho);
+            break;
+        case ENOTDIR:
+            Erro("“%s” não é uma pasta.", caminho);
+            break;
+        case EACCES:
+            Erro("sem permissão para entrar em “%s”.", caminho);
+            break;
+        default:
+            Erro("não foi possível entrar em “%s”: %s.", caminho, strerror(errno));
     }
-    return (ptr);
+    return -1;
+}
+
+//MEMÓRIA
+
+void *AlocarMemoria(size_t tamanho) {
+    return Realocar(NULL, tamanho);
 }
 
 void *Realocar(void *ptr, size_t tamanho) {
-    void *novo_ptr;
+    void *novo_ptr = realloc(ptr, tamanho ? tamanho : 1);
 
-    novo_ptr = realloc(ptr, tamanho);
-    if (!novo_ptr && tamanho != 0) {
-        perror(VERMELHO"erro na realocação"RST);
-        exit(EXIT_FAILURE);
+    if (!novo_ptr) {
+        Erro("faltou memória.");
+        exit(EX_OSERR);
     }
-    return(novo_ptr);
+    return novo_ptr;
+}
+
+//SINAIS E PROCESSOS
+
+/* Teclas que geram sinal: Ctrl+C, Ctrl+\ e Ctrl+Z */
+static const int sinais_do_teclado[] = {SIGINT, SIGQUIT, SIGTSTP};
+#define TOTAL_SINAIS (sizeof(sinais_do_teclado) / sizeof(sinais_do_teclado[0]))
+static struct sigaction sinais_originais[TOTAL_SINAIS];
+static bool sinais_ignorados = false;
+
+/* A sessão ignora esses sinais; só o programa em execução os recebe. */
+void IgnorarSinais(void) {
+    struct sigaction ignorar;
+
+    memset(&ignorar, 0, sizeof(ignorar));
+    ignorar.sa_handler = SIG_IGN;
+    sigemptyset(&ignorar.sa_mask);
+    for (size_t i = 0; i < TOTAL_SINAIS; i++)
+        sigaction(sinais_do_teclado[i], &ignorar, &sinais_originais[i]);
+    sinais_ignorados = true;
+}
+
+static void RestaurarSinais(void) {
+    for (size_t i = 0; sinais_ignorados && i < TOTAL_SINAIS; i++)
+        /* Ctrl+Z segue ignorado: sem jobs, não haveria como retomar. */
+        if (sinais_do_teclado[i] != SIGTSTP)
+            sigaction(sinais_do_teclado[i], &sinais_originais[i], NULL);
 }
 
 pid_t CriarProcesso(void) {
-    pid_t pid;
+    pid_t pid = fork();
 
-    pid = fork();
-    if (pid < 0) {
-        perror(VERMELHO"erro ao criar processo"RST);
-        exit(EX_OSERR);
-    }
-    return(pid);
+    if (pid < 0)
+        Erro("não foi possível criar o processo: %s.", strerror(errno));
+    return pid;
 }
 
+/* Troca o processo atual pelo programa. Só volta a existir código daqui para
+   baixo se o programa não puder ser executado; aí avisa e encerra. */
 void ExecutarComando(const char *arquivo, char *const argv[]) {
-    if (!arquivo || !argv) {
-        fprintf(stderr, VERMELHO"argumentos inválidos para ExecutarComando\n"RST);
-        exit(EXIT_FAILURE);
+    struct stat info;
+    const char *parecido;
+    int codigo = EX_SEM_PERMISSAO;
+    int erro;
+
+    RestaurarSinais();
+    execvp(arquivo, argv);
+    erro = errno;
+
+    if (strchr(arquivo, '/') && stat(arquivo, &info) == 0 && S_ISDIR(info.st_mode)) {
+        Erro("“%s” é uma pasta. Para entrar nela: cd \"%s\"", arquivo, arquivo);
+    } else if (erro == ENOENT || erro == ENOTDIR) {
+        codigo = EX_NAO_ENCONTRADO;
+        parecido = ComandoParecido(arquivo);
+        if (strchr(arquivo, '/'))
+            Erro("não foi possível encontrar “%s”.", arquivo);
+        else if (parecido)
+            Erro("o comando “%s” não existe. Você quis dizer “%s”?", arquivo, parecido);
+        else
+            Erro("o comando “%s” não existe. Digite “%shelp” para ver a lista.",
+                 arquivo, em_sessao ? "" : PALAVRA " ");
+    } else if (erro == EACCES) {
+        Erro("sem permissão para executar “%s”.", arquivo);
+    } else {
+        Erro("não foi possível executar “%s”: %s.", arquivo, strerror(erro));
     }
-    if (execvp(arquivo, argv) == -1) {
-        perror(VERMELHO"comando não encontrado"RST);
-        exit(EX_UNAVAILABLE);
-    }
+    fflush(stderr);
+    _exit(codigo);
 }
 
-pid_t EsperarProcesso(int *status) {
+/* Espera um filho específico. O status sai como o waitpid entrega. */
+pid_t EsperarProcessoEspecifico(pid_t pid, int *status, int opcoes) {
     pid_t resultado;
 
-    if (!status) {
-        fprintf(stderr, VERMELHO"EsperarProcesso: argumento status é obrigatório\n"RST);
-        return (-1);
-    }
-    resultado = wait(status);
+    do {
+        resultado = waitpid(pid, status, opcoes);
+    } while (resultado == -1 && errno == EINTR);
     if (resultado == -1)
-        perror(VERMELHO"erro ao esperar processo"RST);
-    if (WIFEXITED(*status))
-        *status = WEXITSTATUS(*status); 
-    return (resultado);
-}
-
-
-void imprimir_banner(void){
-imprimir(VERDE"███╗   ███╗██╗███╗   ██╗██╗    ███████╗██╗  ██╗███████╗██╗     ██╗\n"     
-"████╗ ████║██║████╗  ██║██║    ██╔════╝██║  ██║██╔════╝██║     ██║\n"     
-"██╔████╔██║██║██╔██╗ ██║██║    ███████╗███████║█████╗  ██║     ██║\n"     
-"██║╚██╔╝██║██║██║╚██╗██║██║    ╚════██║██╔══██║██╔══╝  ██║     ██║\n"     
-"██║ ╚═╝ ██║██║██║ ╚████║██║    ███████║██║  ██║███████╗███████╗███████╗\n"
-"╚═╝     ╚═╝╚═╝╚═╝  ╚═══╝╚═╝    ╚══════╝╚═╝  ╚═╝╚══════╝╚══════╝╚══════╝\n"
-"                                                                       \n"RST);
-}
-void carregamentoAnimado() 
-{
-    const char *carregando[] = {
-        "[      ]",
-        "[=     ]",
-        "[==    ]",
-        "[===   ]",
-        "[====💥]",
-    };
- const int quadros = sizeof(carregando) / sizeof(carregando[0]);
-
-	imprimir(VERMELHO"Saindo do shell...\n"RST);
-
-    // Loop through the "charging" animation for 3 seconds
-    for (int i = 0; i < quadros; i++) {
-        imprimir("\r" AMARELO "%s" RST, carregando[i]);
-        fflush(stdout);  // Force update the console
-        usleep(421337);  
-    }
-	imprimir(CIANO"\n✅ EXIT ✅\n"RST);
-	exit(EX_OK);
+        Erro("não foi possível esperar o processo: %s.", strerror(errno));
+    return resultado;
 }
