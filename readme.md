@@ -32,6 +32,11 @@ A sessão abre com um banner e mostra a pasta atual: `liga ~/projetos $`.
 |---|---|
 | `help` | lista os comandos |
 | `cd pasta` | entra na pasta; `cd ..` sobe, `cd -` volta para a anterior, `cd` ou `cd ~` vai para a pasta pessoal |
+| `cd nome` | entra na pasta com aquele nome ou, se ela não existir ali, no projeto registrado |
+| `login` · `logout` | conecta e desconecta a conta do GitHub |
+| `get dono/repo` | traz um projeto do GitHub para a pasta atual e o registra |
+| `list` | mostra os projetos registrados |
+| `doctor` | confere o ambiente e diz como resolver o que falta |
 | `clear` | limpa a tela |
 | `exit` | sai |
 
@@ -40,7 +45,7 @@ Os comandos marcados com `*` no `help` ainda não estão disponíveis.
 | Tecla | O que faz |
 |---|---|
 | ↑ ↓ | percorre os comandos já digitados, também os de sessões anteriores |
-| Tab | completa comandos e caminhos; com várias opções, cada Tab mostra a próxima |
+| Tab | completa comandos, caminhos e, no `cd`, projetos; com várias opções, cada Tab mostra a próxima |
 | Ctrl+C | cancela o programa em execução ou descarta a linha |
 | Ctrl+L | limpa a tela |
 | Ctrl+D | sai, com a linha vazia |
@@ -64,6 +69,47 @@ Num programa do computador, o código é o do próprio programa.
 
 **Ainda não funcionam:** `|`, `>`, `<` e `&` (o terminal avisa e não executa a linha),
 `*.md`, variáveis como `$X`, e scripts.
+
+## Projetos
+
+```bash
+get dono/repo
+```
+
+O projeto vem para uma pasta nova, dentro da pasta em que você está, e entra no registro. Depois,
+`cd repo` leva até ele de qualquer lugar. O endereço copiado do GitHub também serve, e só o nome
+(`get repo`) procura na sua conta. O `get` não mexe em pasta que já existe e não registra uma cópia
+que falhou.
+
+**Registro:** fica em `~/.liga/projetos`, um projeto por linha: nome, tabulação e caminho completo.
+Só a sua conta do computador lê o arquivo. Dois projetos não podem ter o mesmo nome, a não ser que
+a pasta do antigo tenha sumido: aí o novo toma o lugar. Se você mudar uma pasta de lugar, corrija a
+linha dela num editor de texto. Para tirar um projeto da lista, apague a linha; a pasta continua
+onde está.
+
+**`liga.toml`:** é o arquivo que identifica um projeto do pack. O terminal o procura na pasta atual
+e nas de cima, e lê esta seção:
+
+```toml
+[projeto]
+nome = "instascraper"
+tipo = "repo"          # ou "site"
+```
+
+O `list` mostra o tipo, ou `-` quando ele falta. O nome usado no `cd` é o do repositório.
+
+## Conta do GitHub
+
+O `login` precisa do [`gh`](https://cli.github.com), o programa oficial do GitHub. É ele que abre o
+navegador e guarda o acesso. O `liga` não vê, não pede e não guarda senha. A conta só faz falta para
+repositório privado e para `get` só com o nome; projeto público vem sem login.
+
+## Conferir o ambiente
+
+O `doctor` olha o `git`, o `gh`, o login, o Node (versão 24), a porta 4321, o `liga.toml`, as
+dependências do projeto em que você está e as pastas registradas. Ele não instala nem muda nada.
+Cada linha começa com `certo`, `aviso` (dá para trabalhar sem isso) ou `erro`. Com algum `erro`, o
+código de saída é 1.
 
 ## Histórico
 
@@ -90,12 +136,14 @@ Se o arquivo não puder ser lido ou gravado, a sessão avisa uma vez e segue nor
 make test
 ```
 
-Precisa do Python 3.9 ou mais novo, sem pacotes extras. Os testes de teclas usam um pseudoterminal.
+Precisa do Python 3.9 ou mais novo e do `git`, sem pacotes extras. Os testes não usam a internet nem
+a sua conta: o `gh` deles é falso. Os testes de teclas usam um pseudoterminal.
 
 ## Trocar a palavra reservada
 
 A palavra `liga` está definida só em [`script/palavra.h`](script/palavra.h). Troque ali e rode
-`make`: banner, prompt, ajuda, erros e o nome do executável mudam juntos.
+`make`: banner, prompt, ajuda, erros e o nome do executável mudam juntos, e também
+a pasta `~/.liga`. O nome do arquivo `liga.toml` não muda, porque os sites também o leem.
 
 ## Código
 
@@ -105,6 +153,11 @@ A palavra `liga` está definida só em [`script/palavra.h`](script/palavra.h). T
 | `script/index.c` | a tabela `comandos_integrados[]`, a sessão e o `main` |
 | `script/builtin.c` | os comandos internos |
 | `script/entrada.c` | leitura da linha, aspas e símbolos |
+| `script/projetos.c` | o registro, o `liga.toml` e o `list` |
+| `script/conta.c` | `login` e `logout`, pelo `gh` |
+| `script/get.c` | o `get` |
+| `script/doctor.c` | o `doctor` |
+| `script/guardado.c` | leitura e gravação segura em `~/.liga` |
 | `script/completar.c` | a tecla Tab |
 | `script/historico.c` | o histórico guardado entre sessões |
 | `script/sugestao.c` | o comando mais parecido |
@@ -112,5 +165,5 @@ A palavra `liga` está definida só em [`script/palavra.h`](script/palavra.h). T
 | `script/utils.c` | cores, erros, pastas, sinais e processos |
 | `script/linenoise/` | biblioteca de edição de linha, com licença própria ([detalhes](script/linenoise/LEIAME.md)) |
 
-Para criar um comando, escreva a função em `builtin.c` e ponha uma linha em
+Para criar um comando, escreva a função em `builtin.c` (ou num arquivo próprio) e ponha uma linha em
 `comandos_integrados[]`: ajuda, Tab e sugestões leem dessa tabela.

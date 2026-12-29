@@ -12,6 +12,7 @@ import resource
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -28,12 +29,46 @@ BIN = Path(os.environ.get("LIGA_BIN", RAIZ / PALAVRA)).resolve()
 
 CTRL_C, CTRL_D, CTRL_L, CTRL_Z = "\x03", "\x04", "\x0c", "\x1a"
 CIMA, ESQUERDA, TAB = "\x1b[A", "\x1b[D", "\t"
-DISPONIVEIS = ["help", "cd", "clear", "exit"]
+DISPONIVEIS = ["help", "cd", "clear", "exit", "doctor", "login", "logout", "get", "list"]
 INDISPONIVEIS = [
-    "landing-page", "docs", "area-de-membros", "mcp", "install", "update", "doctor",
-    "login", "logout", "new site", "new repo", "get", "list", "new page", "check",
-    "publish", "logs", "stop",
+    "landing-page", "docs", "area-de-membros", "mcp", "install", "update",
+    "new site", "new repo", "new page", "check", "publish", "logs", "stop",
 ]
+
+# Faz as vezes do gh. A conta conectada fica num arquivo, cada chamada é anotada, e
+# nada sai para a internet nem encosta na conta de verdade.
+GH_FALSO = r"""#!/bin/sh
+dados=$(dirname "$0")
+echo "$*" >> "$dados/chamadas"
+conta=$(cat "$dados/conta" 2>/dev/null)
+case "$conta" in
+    vencida) echo "gh: Bad credentials (HTTP 401)" >&2 ;;
+    sem-rede) echo "error connecting to api.github.com" >&2 ;;
+esac
+case "$1 $2" in
+    "api --hostname")
+        [ "$conta" ] || { echo "To get started with GitHub CLI, please run:  gh auth login" >&2; exit 4; }
+        case "$conta" in vencida|sem-rede) exit 1 ;; esac
+        case "$4" in
+            user) echo "$conta" ;;
+            repos/*)
+                [ -d "$dados/github/${4#repos/}.git" ] && { echo "${4#repos/}"; exit 0; }
+                echo '{"message":"Not Found"}'; echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+        esac ;;
+    "auth login")
+        [ -e "$dados/login-falha" ] && exit 1
+        echo "abrindo o navegador"; echo carol-teste > "$dados/conta" ;;
+    "auth logout")
+        [ -e "$dados/logout-falha" ] && exit 1
+        rm "$dados/conta"
+        [ -e "$dados/outra" ] && mv "$dados/outra" "$dados/conta"
+        exit 0 ;;
+    "repo clone")
+        [ -e "$dados/clone-falha" ] && { [ -s "$dados/clone-falha" ] && mkdir "$4"; exit 1; }
+        exec git clone -q "$dados/github/${3#github.com/}.git" "$4" ;;
+    *) exit 9 ;;
+esac
+"""
 
 
 def sem_cores(texto):
@@ -44,8 +79,26 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.casa = os.path.realpath(tempfile.mkdtemp(prefix="liga-teste-"))
         self.addCleanup(shutil.rmtree, self.casa)
-        self.env = {k: v for k, v in os.environ.items() if k not in ("OLDPWD", "NO_COLOR")}
-        self.env.update(HOME=self.casa, TERM="xterm")
+        self.env = {k: v for k, v in os.environ.items() if k not in ("OLDPWD", "NO_COLOR", "XDG_CONFIG_HOME", "GH_HOST")
+                    and not re.match(r"(GH|GITHUB)_.*TOKEN|GIT_", k)}
+        # o gh falso vem sempre primeiro: nenhum teste chega à conta de verdade
+        self.falsos = Path(tempfile.mkdtemp(prefix="liga-falsos-"))
+        self.addCleanup(shutil.rmtree, self.falsos)
+        self.falso("gh", GH_FALSO)
+        # e o git só copia do próprio computador
+        self.env.update(HOME=self.casa, TERM="xterm", GIT_ALLOW_PROTOCOL="file",
+                        PATH=f"{self.falsos}:{self.env['PATH']}")
+
+    def falso(self, nome, texto):
+        arquivo = self.falsos / nome
+        arquivo.write_text(texto)
+        arquivo.chmod(0o755)
+
+    def so_com(self, *programas):
+        """Deixa no PATH só os programas falsos e estes do computador."""
+        for nome in programas:
+            (self.falsos / nome).symlink_to(shutil.which(nome))
+        self.env["PATH"] = str(self.falsos)
 
     def direto(self, *args, entrada=""):
         """Roda `liga <args>` de fora da sessão."""
@@ -212,7 +265,7 @@ class PalavraReservada(Base):
         for arquivo in (RAIZ / "script").glob("*.[ch]"):
             codigo = re.sub(r"/\*.*?\*/|//[^\n]*", "", arquivo.read_text(), flags=re.S)
             textos = re.findall(r'"((?:[^"\\\n]|\\.)*)"', codigo)
-            achados = [x for x in textos if re.search(rf"\b{PALAVRA}\b(?! o servidor)", x)]
+            achados = [x for x in textos if re.search(rf"\b{PALAVRA}\b(?! o servidor|\.toml)", x)]
             esperado = [PALAVRA] if arquivo.name == "palavra.h" else []
             self.assertEqual(achados, esperado, arquivo.name)
 
@@ -450,7 +503,7 @@ class Teclas(Base):
         self.assertIn("“landing-page” ainda não", t.comando("lan" + TAB))
         self.assertIn("“new page” ainda não", t.comando("ne" + TAB + "p" + TAB))
         # várias opções: cada Tab mostra a próxima (login, logout, logs)
-        self.assertIn("“logout” ainda não", t.comando("lo" + TAB + TAB))
+        self.assertIn("Nenhuma conta", t.comando("lo" + TAB + TAB))
 
     def test_tab_caminhos(self):
         os.makedirs(f"{self.casa}/Guia de Coleta/sub")
@@ -661,6 +714,501 @@ class Historico(Base):
         self.abrir().comando("\x1b[200~echo um\necho dois\x1b[201~")
         self.assertEqual(self.arquivo.read_bytes(), b"echo antigo\necho um\recho dois\n")
         self.assertEqual(self.abrir().comando(CIMA), "um\ndois")
+
+
+class ComProjetos(Base):
+    def setUp(self):
+        super().setUp()
+        self.registro = Path(self.casa, f".{PALAVRA}/projetos")
+
+    def registrar(self, *pares, criar=True):
+        self.registro.parent.mkdir(exist_ok=True)
+        with self.registro.open("a") as f:
+            for nome, caminho in pares:
+                f.write(f"{nome}\t{caminho}\n")
+                if criar:
+                    os.makedirs(caminho, exist_ok=True)
+
+    def conectar(self, conta="carol-teste"):
+        (self.falsos / "conta").write_text(conta + "\n")
+
+    def chamadas(self):
+        arquivo = self.falsos / "chamadas"
+        return arquivo.read_text().splitlines() if arquivo.exists() else []
+
+    def repositorio(self, nome, **arquivos):
+        """Cria um repositório no GitHub falso."""
+        fonte = Path(tempfile.mkdtemp(dir=self.falsos))
+        for arquivo, texto in {"LEIAME.md": "oi\n", **arquivos}.items():
+            (fonte / arquivo).write_text(texto)
+        def git(*args):
+            subprocess.run(["git", *args], cwd=fonte, check=True, capture_output=True,
+                           env=self.env)
+        git("init", "-q")
+        git("add", ".")
+        git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "um")
+        git("clone", "-q", "--bare", ".", str(self.falsos / f"github/{nome}.git"))
+
+    def github_no_git(self):
+        """O git de verdade passa a achar o GitHub falso no lugar do site."""
+        Path(self.casa, ".gitconfig").write_text(
+            f'[url "{self.falsos}/github/"]\n\tinsteadOf = https://github.com/\n')
+
+
+class Conta(ComProjetos):
+    def test_login_confirma_a_conta(self):
+        for rodar in (lambda: self.direto("login"), lambda: self.linhas("login")):
+            r = rodar()
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            self.assertIn("Conta conectada: carol-teste", r.stdout)
+            (self.falsos / "conta").unlink()
+
+    def test_login_ja_conectado(self):
+        self.conectar()
+        r = self.direto("login")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("já está na conta carol-teste", r.stdout)
+        self.assertFalse([c for c in self.chamadas() if c.startswith("auth")])
+
+    def test_login_com_acesso_vencido(self):
+        self.conectar("vencida")
+        self.assertIn("Conta conectada: carol-teste", self.direto("login").stdout)
+
+    def test_login_que_falha(self):
+        (self.falsos / "login-falha").touch()
+        r = self.direto("login")
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn(f"{PALAVRA} login", r.stderr)
+        self.env["GH_TOKEN"] = "valor-de-teste"
+        r = self.direto("login")
+        self.assertIn("GH_TOKEN", r.stderr)
+        self.assertNotIn("valor-de-teste", r.stdout + r.stderr)
+
+    def test_sem_internet(self):
+        self.conectar("sem-rede")
+        r = self.direto("login")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Confira a internet", r.stderr)
+        # sair não depende da internet
+        self.assertEqual(self.direto("logout").returncode, 0)
+        self.assertFalse((self.falsos / "conta").exists())
+
+    def test_logout(self):
+        self.assertIn("Nenhuma conta", self.direto("logout").stdout)
+        self.conectar()
+        r = self.linhas("logout")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn("carol-teste saiu", r.stdout)
+        self.assertIn("auth logout --hostname github.com --user carol-teste", self.chamadas())
+
+    def test_logout_com_duas_contas(self):
+        self.conectar()
+        (self.falsos / "outra").write_text("conta-dois\n")
+        self.assertIn("outra conta sua: conta-dois", self.direto("logout").stdout)
+
+    def test_logout_que_falha(self):
+        self.conectar()
+        (self.falsos / "logout-falha").touch()
+        r = self.direto("logout")
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("não concluiu", r.stderr)
+
+    def test_sem_gh(self):
+        (self.falsos / "gh").unlink()
+        self.so_com()
+        for comando in ("login", "logout"):
+            r = self.direto(comando)
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+            self.assertIn("https://cli.github.com", r.stderr)
+        r = self.linhas("login", "echo segue")
+        self.assertEqual(r.stdout, "segue\n")
+
+    def test_argumento_a_mais(self):
+        for comando in ("login", "logout", "list", "doctor"):
+            self.assertEqual(self.direto(comando, "x").returncode, 2, comando)
+        self.assertEqual(self.chamadas(), [])
+
+    def test_consulta_nao_engole_a_entrada(self):
+        self.falso("gh", "#!/bin/sh\ncat >/dev/null\nexit 4\n")
+        self.assertIn("segue\n", self.linhas("logout", "echo segue").stdout)
+
+
+class Get(ComProjetos):
+    def registrados(self):
+        return self.registro.read_text().splitlines() if self.registro.exists() else []
+
+    def test_traz_e_registra(self):
+        self.conectar()
+        self.repositorio("carol-teste/instascraper")
+        r = self.linhas("get instascraper", "list", "cd /", "cd instascraper", "pwd")
+        pasta = f"{self.casa}/instascraper"
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Para entrar: cd instascraper", r.stdout)
+        self.assertIn("não tem liga.toml", r.stdout)
+        self.assertRegex(r.stdout, r"(?m)^instascraper  -     ~/instascraper$")
+        self.assertEqual(r.stdout.splitlines()[-1], pasta)
+        self.assertTrue(Path(pasta, "LEIAME.md").exists())
+        self.assertEqual(self.registrados(), [f"instascraper\t{pasta}"])
+        self.assertEqual(self.registro.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.registro.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_formas_de_escrever(self):
+        self.conectar()
+        self.repositorio("liga-x/coletor")
+        for texto in ("liga-x/coletor", "https://github.com/liga-x/coletor",
+                      "https://github.com/liga-x/coletor.git", "github.com/liga-x/coletor/",
+                      "git@github.com:liga-x/coletor.git"):
+            r = self.direto("get", texto)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            shutil.rmtree(f"{self.casa}/coletor")
+        # a pasta sumiu a cada vez: o registro foi trocado, e não repetido
+        self.assertEqual(len(self.registrados()), 1)
+
+    def test_texto_que_nao_e_repositorio(self):
+        for texto in ("", "..", "-x", "a/b/c", "a/..", "-a/b", "https://exemplo.org/a/b",
+                      "github.com/so-dono", "a b", "a;b", ".git", "ação"):
+            r = self.direto("get", texto)
+            self.assertEqual((r.returncode, r.stdout), (2, ""), texto)
+        self.assertEqual(self.direto("get").returncode, 2)
+        self.assertEqual(self.direto("get", "a", "b").returncode, 2)
+        self.assertEqual(self.chamadas(), [])
+
+    def test_publico_sem_login_e_sem_gh(self):
+        self.repositorio("liga-x/coletor", **{"liga.toml": '[projeto]\ntipo = "repo"\n'})
+        self.github_no_git()
+        r = self.direto("get", "liga-x/coletor")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("liga.toml", r.stdout)
+        self.assertRegex(self.direto("list").stdout, r"^coletor  repo  ~/coletor\n$")
+        shutil.rmtree(f"{self.casa}/coletor")
+        (self.falsos / "gh").unlink()
+        self.so_com("git")
+        self.assertEqual(self.direto("get", "liga-x/coletor").returncode, 0)
+
+    def test_privado_sem_login(self):
+        self.falso("git", "#!/bin/sh\n[ \"$GIT_TERMINAL_PROMPT\" = 0 ] || exit 3\n"
+                   "echo \"fatal: could not read Username for 'https://github.com': "
+                   "terminal prompts disabled\" >&2\nexit 128\n")
+        r = self.linhas("get liga-x/segredo", "echo segue")
+        self.assertIn("não existe ou é privado", r.stderr)
+        self.assertRegex(r.stderr, r"conecte sua conta antes: login")
+        self.assertEqual(r.stdout, "segue\n")
+        self.assertIn(f"{PALAVRA} login", self.direto("get", "liga-x/segredo").stderr)
+        self.assertEqual(self.registrados(), [])
+
+    def test_so_o_nome_sem_login(self):
+        r = self.direto("get", "coletor")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"{PALAVRA} login", r.stderr)
+        self.assertIn("dono/coletor", r.stderr)
+
+    def test_nao_existe_ou_sem_acesso(self):
+        self.conectar()
+        r = self.direto("get", "liga-x/nada")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("a conta carol-teste não tem acesso", r.stderr)
+        self.assertEqual((self.registrados(), os.listdir(self.casa)), ([], []))
+
+    def test_sem_internet(self):
+        self.falso("git", "#!/bin/sh\necho 'fatal: Could not resolve host: github.com' >&2\n"
+                   "exit 128\n")
+        r = self.direto("get", "liga-x/coletor")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("não foi possível falar com o GitHub", r.stderr)
+        self.assertIn("Could not resolve host", r.stderr)
+        # com o gh sem resposta, mandar fazer login seria engano: a conta pode existir
+        self.conectar("sem-rede")
+        r = self.direto("get", "liga-x/coletor")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("conferir sua conta", r.stderr)
+        self.assertNotIn("login", r.stderr)
+
+    def test_sem_git(self):
+        self.so_com()
+        r = self.direto("get", "liga-x/coletor")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("falta o git", r.stderr)
+
+    def test_copia_que_falha(self):
+        self.conectar()
+        self.repositorio("liga-x/coletor")
+        falha = self.falsos / "clone-falha"
+        falha.touch()
+        r = self.direto("get", "liga-x/coletor")
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("não foi registrado", r.stderr)
+        self.assertNotIn("sobrou", r.stderr)
+        falha.write_text("deixa a pasta")
+        self.assertIn("sobrou uma cópia incompleta", self.direto("get", "liga-x/coletor").stderr)
+        self.assertEqual(self.registrados(), [])
+
+    def test_ctrl_c_no_meio_da_copia(self):
+        self.conectar()
+        self.repositorio("liga-x/coletor")
+        self.falso("gh", GH_FALSO.replace("exec git clone -q", "echo copiando; exec sleep 30; :"))
+        t = Terminal(self)
+        t.prompt()
+        t.teclas("get liga-x/coletor\r")
+        t.ate("copiando\r\n")
+        t.teclas(CTRL_C)
+        t.ate("não foi registrado")
+        t.prompt()
+        self.assertIn("Nenhum projeto", t.comando("list"))
+        self.assertEqual(self.registrados(), [])
+
+    def test_nao_sobrescreve(self):
+        self.conectar()
+        self.repositorio("liga-x/coletor")
+        alvo = Path(self.casa, "coletor")
+        for criar in (alvo.mkdir, alvo.touch, lambda: alvo.symlink_to("nada")):
+            criar()
+            r = self.direto("get", "liga-x/coletor")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("já existe", r.stderr)
+            alvo.rmdir() if alvo.is_dir() else alvo.unlink()
+        self.assertEqual((self.registrados(), self.chamadas()), ([], []))
+
+    def test_nome_repetido(self):
+        self.conectar()
+        self.repositorio("liga-x/coletor")
+        antiga = f"{self.casa}/outra/coletor"
+        self.registrar(("coletor", antiga))
+        r = self.direto("get", "liga-x/coletor")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("“coletor”, em “~/outra/coletor”", r.stderr)
+        self.assertFalse(os.path.exists(f"{self.casa}/coletor"))
+        # a pasta antiga sumiu: o nome fica livre
+        os.rmdir(antiga)
+        self.assertEqual(self.direto("get", "liga-x/coletor").returncode, 0)
+        self.assertEqual(self.registrados(), [f"coletor\t{self.casa}/coletor"])
+
+    def test_pasta_com_espaco_e_acento(self):
+        self.conectar()
+        self.repositorio("liga-x/coletor")
+        os.mkdir(f"{self.casa}/Área de coleta")
+        r = self.linhas('cd "Área de coleta"', "get liga-x/coletor", "cd", "cd coletor", "pwd")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(r.stdout.splitlines()[-1], f"{self.casa}/Área de coleta/coletor")
+
+    def test_mantem_o_resto_do_registro(self):
+        self.conectar()
+        self.repositorio("liga-x/coletor")
+        self.registro.parent.mkdir()
+        self.registro.write_text(f"# anotação\nvelho\t{self.casa}/sumiu")
+        self.direto("get", "liga-x/coletor")
+        self.assertEqual(self.registrados(), ["# anotação", f"velho\t{self.casa}/sumiu",
+                                              f"coletor\t{self.casa}/coletor"])
+        self.assertEqual(os.listdir(self.registro.parent), ["projetos"])
+
+    def test_registro_que_nao_da_para_usar(self):
+        self.conectar()
+        self.repositorio("liga-x/coletor")
+        self.registro.parent.mkdir()
+        os.mkfifo(self.registro)
+        r = self.direto("get", "liga-x/coletor")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Nada foi copiado", r.stderr)
+        self.assertFalse(os.path.exists(f"{self.casa}/coletor"))
+        self.registro.unlink()
+        # travado por outro programa durante a gravação
+        self.registro.touch()
+        with self.registro.open() as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            r = self.direto("get", "liga-x/coletor")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("não foi possível registrar", r.stderr)
+        self.assertEqual(self.registrados(), [])
+
+    def test_varios_ao_mesmo_tempo(self):
+        self.conectar()
+        nomes_ = [f"r{i}" for i in range(6)]
+        for nome in nomes_:
+            self.repositorio(f"liga-x/{nome}")
+        abertos = [subprocess.Popen([BIN, "get", f"liga-x/{n}"], cwd=self.casa, env=self.env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                   for n in nomes_]
+        self.assertEqual([p.wait(20) for p in abertos], [0] * 6)
+        self.assertEqual(sorted(l.split("\t")[0] for l in self.registrados()), nomes_)
+
+
+class List(ComProjetos):
+    def test_vazio(self):
+        for r in (self.direto("list"), self.linhas("list")):
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            self.assertIn("Nenhum projeto registrado", r.stdout)
+        self.assertFalse(self.registro.exists())
+
+    def test_mostra_tipo_caminho_e_o_que_sumiu(self):
+        site, acento = f"{self.casa}/Área do site", f"{self.casa}/b"
+        self.registrar(("site", site), ("ação", acento), ("fora", "/nao-existe/x"), criar=False)
+        os.makedirs(site)
+        os.makedirs(acento)
+        Path(site, "liga.toml").write_text(
+            "\ufeff[grupo]\r\ntipo = 'repo'\r\n[ projeto ] # aqui\r\n"
+            "nome = \"x\"\r\ntipo = 'site' # sim\r\n")
+        Path(acento, "liga.toml").write_text('[projeto]\ntipo = "outro"\n')
+        r = self.direto("list")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.stdout.splitlines(), [
+            "site  site  ~/Área do site", "ação  -     ~/b",
+            "fora  -     /nao-existe/x  (a pasta não existe mais)"])
+
+    def test_linhas_estragadas_sao_ignoradas(self):
+        self.registro.parent.mkdir()
+        self.registro.write_bytes(b"\n\t/x\nsem-tab\nrel\tx/y\nnulo\t/a\0b\nx\x1b[2J\t/\n\t")
+        r = self.direto("list")
+        self.assertEqual(r.stdout, "x?[2J  -     /\n")
+
+    def test_registro_ilegivel(self):
+        self.registro.mkdir(parents=True)
+        r = self.direto("list")
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("não foi possível ler", r.stderr)
+        del self.env["HOME"]
+        self.assertIn("HOME", self.direto("list").stderr)
+
+
+class CdProjeto(ComProjetos):
+    def test_de_qualquer_pasta(self):
+        alvo = f"{self.casa}/Área de trabalho/coletor"
+        self.registrar(("coletor", alvo))
+        r = self.linhas("cd /", "cd coletor", "pwd", "cd -")
+        self.assertEqual((r.stdout.splitlines(), r.stderr), ([alvo, "/"], ""))
+        self.assertIn("dentro da sessão", self.direto("cd", "coletor").stderr)
+
+    def test_pasta_vence_e_arquivo_nao(self):
+        self.registrar(("a", f"{self.casa}/longe/a"), ("b", f"{self.casa}/longe/b"))
+        os.makedirs(f"{self.casa}/a/a")
+        Path(self.casa, "b").touch()
+        r = self.linhas("cd a", "pwd", "cd", "cd b", "pwd")
+        self.assertEqual(r.stdout.splitlines(), [f"{self.casa}/a", f"{self.casa}/longe/b"])
+
+    def test_pasta_que_sumiu(self):
+        self.registrar(("coletor", f"{self.casa}/x"), criar=False)
+        r = self.linhas("cd coletor")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("estava em “~/x”, mas essa pasta não existe mais", r.stderr)
+
+    def test_caminho_nao_e_projeto(self):
+        self.registrar(("coletor", f"{self.casa}/longe/coletor"))
+        for destino in ("./coletor", "coletor/", "~/coletor"):
+            r = self.linhas(f"cd {destino}")
+            self.assertIn("não existe", r.stderr)
+            self.assertEqual(r.returncode, 1)
+
+    def test_tab(self):
+        self.registrar(("coletor", f"{self.casa}/longe/coletor"))
+        t = Terminal(self)
+        t.prompt()
+        t.teclas("cd col" + TAB + "\r")
+        t.ate(f"{PALAVRA} ~/longe/coletor $ ")
+
+
+class Doctor(ComProjetos):
+    def setUp(self):
+        super().setUp()
+        self.conectar()
+        self.falso("node", "#!/bin/sh\necho v24.22.3\n")
+        self.falso("npm", "#!/bin/sh\necho 11.0.0\n")
+
+    def projeto(self, toml='[projeto]\nnome = "x"\ntipo = "site"\n'):
+        raiz = Path(self.casa, "Meu Projeto")
+        raiz.mkdir(exist_ok=True)
+        (raiz / "liga.toml").write_text(toml)
+        return raiz
+
+    def rodar(self, pasta="Meu Projeto"):
+        return self.linhas(f'cd "{pasta}"', "doctor")
+
+    def test_tudo_certo(self):
+        raiz = self.projeto()
+        (raiz / "docs/content").mkdir(parents=True)
+        (raiz / "docs/package.json").write_text('{"dependencies": {"astro": "7"}}')
+        (raiz / "docs/node_modules").mkdir()
+        # de uma pasta de dentro: o liga.toml é procurado subindo
+        r = self.rodar("Meu Projeto/docs/content")
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        for trecho in ("git version", "conta carol-teste", "Node v24.22.3", "porta 4321",
+                       "projeto x, do tipo site", "dependências de ~/Meu Projeto/docs"):
+            self.assertIn(trecho, r.stdout)
+        self.assertNotIn("erro ", r.stdout)
+
+    def test_dependencias_que_faltam(self):
+        raiz = self.projeto()
+        for nome in ("docs", "landing-page", "simples"):
+            (raiz / nome).mkdir()
+            (raiz / nome / "package.json").write_text(
+                "{}" if nome == "simples" else '{"devDependencies": {"a": "1"}}')
+        r = self.rodar()
+        self.assertEqual(r.returncode, 1)
+        for nome in ("docs", "landing-page"):
+            self.assertIn(f'npm install --prefix "{raiz}/{nome}"', r.stdout)
+        self.assertNotIn("simples", r.stdout)
+        self.assertEqual(sorted(os.listdir(raiz / "docs")), ["package.json"])
+        # com workspaces, os pacotes ficam na pasta de fora
+        (raiz / "package.json").write_text('{"workspaces": ["docs"], "devDependencies": {}}')
+        (raiz / "node_modules").mkdir()
+        self.assertEqual(self.rodar().returncode, 0)
+
+    def test_programas_que_faltam(self):
+        for nome in ("gh", "node", "npm"):
+            (self.falsos / nome).unlink()
+        self.so_com()
+        r = self.direto("doctor")
+        self.assertEqual((r.returncode, r.stderr), (1, ""))
+        for trecho in ("git: não encontrado", "gh: não encontrado", "Node: não encontrado",
+                       "https://nodejs.org", "não está num projeto"):
+            self.assertIn(trecho, r.stdout)
+        self.falso("node", "#!/bin/sh\necho v24.22.3\n")
+        self.assertIn("npm: não encontrado", self.direto("doctor").stdout)
+
+    def test_versoes_do_node(self):
+        for versao, codigo, trecho in [("v22.1.0", 1, "precisam da 24"),
+                                       ("v26.0.0", 0, "testados com a 24"),
+                                       ("quebrado", 1, "não funciona")]:
+            self.falso("node", f"#!/bin/sh\necho {versao}\n")
+            r = self.direto("doctor")
+            self.assertEqual(r.returncode, codigo, versao)
+            self.assertIn(trecho, r.stdout)
+
+    def test_conta(self):
+        for conta, trecho in [("", "nenhuma conta"), ("vencida", "não aceita mais"),
+                              ("sem-rede", "não respondeu")]:
+            self.conectar(conta) if conta else (self.falsos / "conta").unlink()
+            r = self.direto("doctor")
+            # abrir projetos e escrever não dependem de login: é aviso, não erro
+            self.assertEqual(r.returncode, 0)
+            self.assertIn(trecho, r.stdout)
+        self.assertFalse([c for c in self.chamadas() if c.startswith("auth")])
+
+    def test_porta_ocupada(self):
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", 4321))
+                s.listen()
+            except OSError:
+                pass            # já está em uso por outro programa: serve igual
+            r = self.direto("doctor")
+        self.assertIn("porta 4321: em uso", r.stdout)
+
+    def test_liga_toml_incompleto(self):
+        for toml, codigo, trecho in [
+            ('[grupo]\nnome = "Liga"\n', 0, "falta o nome e o tipo"),
+            ('[projeto]\nnome = "x"\n', 0, "falta o tipo"),
+            ('[projeto]\nnome = sem aspas\ntipo = "repo"\n', 0, "falta o nome."),
+            ('[projeto]\nnome = "x"\ntipo = "blog"\n', 1, '"site" ou "repo"'),
+        ]:
+            self.projeto(toml)
+            r = self.rodar()
+            self.assertEqual(r.returncode, codigo, toml)
+            self.assertIn(trecho, r.stdout)
+
+    def test_projeto_que_sumiu(self):
+        self.registrar(("velho", f"{self.casa}/velho"), criar=False)
+        r = self.direto("doctor")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("projeto velho: a pasta ~/velho não existe mais", r.stdout)
 
 
 def nomes(suite):

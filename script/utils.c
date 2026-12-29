@@ -1,4 +1,6 @@
 #include "index.h"
+#include <fcntl.h>
+#include <limits.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -24,7 +26,41 @@ void Erro(const char *formato, ...) {
     fputc('\n', stderr);
 }
 
+/* Um printf que devolve o texto. Quem chama libera. */
+char *Formatar(const char *formato, ...) {
+    va_list lista;
+    int tamanho;
+    char *texto;
+
+    va_start(lista, formato);
+    tamanho = vsnprintf(NULL, 0, formato, lista);
+    va_end(lista);
+    texto = AlocarMemoria((size_t)tamanho + 1);
+    va_start(lista, formato);
+    vsnprintf(texto, (size_t)tamanho + 1, formato, lista);
+    va_end(lista);
+    return texto;
+}
+
+/* Como escrever um comando do terminal numa mensagem: "list" ou "liga list". */
+const char *Prefixo(void) {
+    return em_sessao ? "" : PALAVRA " ";
+}
+
 //PASTAS
+
+/* O caminho com ~ e sem caracteres que mexem no terminal. Quem chama libera. */
+char *ParaMostrar(const char *caminho) {
+    const char *casa = PastaPessoal();
+    size_t n = casa ? strlen(casa) : 0;
+    bool til = n > 1 && !strncmp(caminho, casa, n) && (!caminho[n] || caminho[n] == '/');
+    char *texto = Formatar("%s%s", til ? "~" : "", til ? caminho + n : caminho);
+
+    for (char *c = texto; *c; c++)
+        if ((unsigned char)*c < ' ' || *c == 127)
+            *c = '?';
+    return texto;
+}
 
 bool ObterDiretorioAtual(char *buf, size_t tamanho) {
     return getcwd(buf, tamanho) != NULL;
@@ -148,7 +184,7 @@ void ExecutarComando(const char *arquivo, char *const argv[]) {
             Erro("o comando “%s” não existe. Você quis dizer “%s”?", arquivo, parecido);
         else
             Erro("o comando “%s” não existe. Digite “%shelp” para ver a lista.",
-                 arquivo, em_sessao ? "" : PALAVRA " ");
+                 arquivo, Prefixo());
     } else if (erro == EACCES) {
         Erro("sem permissão para executar “%s”.", arquivo);
     } else {
@@ -156,6 +192,66 @@ void ExecutarComando(const char *arquivo, char *const argv[]) {
     }
     fflush(stderr);
     _exit(codigo);
+}
+
+bool ProgramaExiste(const char *nome) {
+    const char *caminho = getenv("PATH");
+    bool achou = false;
+
+    while (caminho && !achou) {
+        size_t n = strcspn(caminho, ":");
+        char *arquivo = Formatar("%.*s/%s", n ? (int)n : 1, n ? caminho : ".", nome);
+        struct stat info;
+
+        achou = stat(arquivo, &info) == 0 && S_ISREG(info.st_mode)
+                && access(arquivo, X_OK) == 0;
+        free(arquivo);
+        caminho = caminho[n] ? caminho + n + 1 : NULL;
+    }
+    return achou;
+}
+
+/* Roda um programa sem mostrar nada nem perguntar nada, e devolve o código de
+   saída. Em `saida` ficam as mensagens e os erros; quem chama libera. */
+int CapturarPrograma(char *const argv[], char **saida) {
+    int cano[2], status;
+    size_t tamanho;
+    pid_t pid;
+
+    *saida = NULL;
+    fflush(NULL);
+    if (pipe(cano) != 0) {
+        *saida = Formatar("%s", strerror(errno));
+        return EX_OSERR;
+    }
+    pid = CriarProcesso();
+    if (pid == 0) {
+        int nada = open("/dev/null", O_RDONLY);
+
+        dup2(nada, STDIN_FILENO);
+        dup2(cano[1], STDOUT_FILENO);
+        dup2(cano[1], STDERR_FILENO);
+        close(nada);
+        close(cano[0]);
+        close(cano[1]);
+        setenv("LC_ALL", "C", 1);           /* mensagens sempre em inglês */
+        setenv("GIT_TERMINAL_PROMPT", "0", 1);
+        setenv("GIT_ASKPASS", "", 1);
+        setenv("GCM_INTERACTIVE", "never", 1);
+        setenv("GH_PROMPT_DISABLED", "1", 1);
+        setenv("GH_NO_UPDATE_NOTIFIER", "1", 1);
+        unsetenv("GH_DEBUG");
+        ExecutarComando(argv[0], argv);
+    }
+    close(cano[1]);
+    if (pid > 0)
+        *saida = LerTudo(cano[0], &tamanho);
+    close(cano[0]);
+    if (!*saida)
+        *saida = Formatar("%s", "");
+    if (pid < 0 || EsperarProcessoEspecifico(pid, &status, 0) != pid)
+        return EX_OSERR;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : EX_SINAL + WTERMSIG(status);
 }
 
 /* Espera um filho específico. O status sai como o waitpid entrega. */

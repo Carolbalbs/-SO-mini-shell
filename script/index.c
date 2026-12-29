@@ -15,7 +15,7 @@ static struct termios terminal_inicial;
 */
 t_comando_integrado comandos_integrados[] = {
     {"help", index_ajuda, "Sessão", "mostra esta lista"},
-    {"cd", index_cd, "Sessão", "muda de pasta: cd pasta, cd .., cd - (volta), cd ~"},
+    {"cd", index_cd, "Sessão", "muda de pasta (cd pasta, cd .., cd -, cd ~) ou entra num projeto pelo nome"},
     {"clear", index_limpar, "Sessão", "limpa a tela (ou Ctrl+L)"},
     {"exit", index_sair, "Sessão", "sai (ou Ctrl+D)"},
 
@@ -26,15 +26,15 @@ t_comando_integrado comandos_integrados[] = {
 
     {"install", index_indisponivel, "Preparar", "baixa as dependências dos projetos"},
     {"update", index_indisponivel, "Preparar", "traz a versão nova do pack"},
-    {"doctor", index_indisponivel, "Preparar", "confere o ambiente e diz como resolver"},
+    {"doctor", index_doctor, "Preparar", "confere o ambiente e diz como resolver"},
 
-    {"login", index_indisponivel, "Conta", "conecta a conta do GitHub"},
-    {"logout", index_indisponivel, "Conta", "desconecta a conta do GitHub"},
+    {"login", index_login, "Conta", "conecta a conta do GitHub"},
+    {"logout", index_logout, "Conta", "desconecta a conta do GitHub"},
 
     {"new site", index_indisponivel, "Projetos", "cria um site a partir da semente"},
     {"new repo", index_indisponivel, "Projetos", "cria um repositório a partir da semente"},
-    {"get", index_indisponivel, "Projetos", "traz um projeto que já existe no GitHub"},
-    {"list", index_indisponivel, "Projetos", "mostra os projetos registrados"},
+    {"get", index_get, "Projetos", "traz um projeto do GitHub: get repo ou get dono/repo"},
+    {"list", index_listar, "Projetos", "mostra os projetos registrados"},
 
     {"new page", index_indisponivel, "Conteúdo", "cria uma página"},
     {"check", index_indisponivel, "Conteúdo", "confere se o conteúdo está certo"},
@@ -83,15 +83,11 @@ static bool FaltaSegundaPalavra(const char *primeira) {
     return achou;
 }
 
-static int ExecutarPrograma(char **args) {
+/* Roda um programa e espera ele terminar. Devolve o código de saída. */
+int RodarPrograma(char **args) {
     int status;
 
     fflush(NULL);
-    /* Chamado direto, o programa toma o lugar deste processo: sinais e código
-       de saída chegam a quem chamou sem intermediário. */
-    if (!em_sessao)
-        ExecutarComando(args[0], args);
-
     pid_t pid = CriarProcesso();
     if (pid < 0)
         return EX_OSERR;
@@ -117,6 +113,15 @@ static int ExecutarPrograma(char **args) {
         return EX_SINAL + WTERMSIG(status);
     }
     return EX_OSERR;
+}
+
+static int ExecutarPrograma(char **args) {
+    fflush(NULL);
+    /* Chamado direto, o programa toma o lugar deste processo: sinais e código
+       de saída chegam a quem chamou sem intermediário. */
+    if (!em_sessao)
+        ExecutarComando(args[0], args);
+    return RodarPrograma(args);
 }
 
 static int ExecutarArgumentos(char **args) {

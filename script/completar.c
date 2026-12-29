@@ -129,6 +129,37 @@ static void OpcoesDeCaminho(t_opcoes *opcoes, const t_palavra *palavra, bool so_
     free(pasta);
 }
 
+/* Nomes de projeto para o cd. Pasta com o mesmo nome vence e já está na lista. */
+static void OpcoesDeProjeto(t_opcoes *opcoes, const t_palavra *palavra) {
+    const char *texto = palavra->texto ? palavra->texto : "";
+    t_projetos projetos;
+    struct stat info;
+
+    if (palavra->til || strchr(texto, '/') || !LerProjetos(&projetos))
+        return;
+    for (size_t i = 0; i < projetos.total; i++) {
+        const char *nome = projetos.itens[i].nome;
+
+        if (strncmp(nome, texto, strlen(texto)) || TemControle(nome)
+            || AcharProjeto(&projetos, nome) != &projetos.itens[i]
+            || (stat(nome, &info) == 0 && S_ISDIR(info.st_mode)))
+            continue;
+        Adicionar(opcoes, PorAspas(nome, false, palavra->inicio[0] == '"'
+                                   || palavra->inicio[0] == '\''));
+    }
+    LiberarProjetos(&projetos);
+}
+
+/* Estes comandos não recebem arquivo nem pasta. */
+static bool SemCaminho(const char *comando) {
+    const char *nomes[] = {"login", "logout", "get", "list", "doctor"};
+
+    for (size_t i = 0; i < sizeof(nomes) / sizeof(nomes[0]); i++)
+        if (!strcmp(comando, nomes[i]))
+            return true;
+    return false;
+}
+
 static void Completar(const char *linha, linenoiseCompletions *lista) {
     const char *cursor = linha;
     char *anterior = Juntar("", "", "");    /* primeira palavra do comando */
@@ -162,8 +193,10 @@ static void Completar(const char *linha, linenoiseCompletions *lista) {
         OpcoesDeComando(&opcoes, "", texto);
     else if (posicao == 1)
         OpcoesDeComando(&opcoes, anterior, texto);
-    if (!opcoes.total && (posicao > 0 || palavra.til || strchr(texto, '/')))
+    if (!opcoes.total && !SemCaminho(anterior) && (posicao > 0 || palavra.til || strchr(texto, '/')))
         OpcoesDeCaminho(&opcoes, &palavra, posicao > 0 && !strcmp(anterior, "cd"));
+    if (posicao == 1 && !strcmp(anterior, "cd"))
+        OpcoesDeProjeto(&opcoes, &palavra);
 
     if (opcoes.total)
         qsort(opcoes.itens, opcoes.total, sizeof(char *), Comparar);

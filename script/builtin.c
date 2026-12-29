@@ -80,6 +80,41 @@ int index_ajuda(char **args) {
     return EX_OK;
 }
 
+/* A pasta com aquele nome vem primeiro; se ela não existir, vale o projeto
+   registrado (D39). Só um nome simples pode ser de projeto. */
+static int EntrarNaPasta(const char *destino) {
+    t_projetos projetos;
+    const t_projeto *projeto;
+    int resultado = -1;
+
+    if (strchr(destino, '/'))
+        return MudarDiretorio(destino);
+    if (chdir(destino) == 0)
+        return 0;
+    if (errno != ENOENT && errno != ENOTDIR)
+        return MudarDiretorio(destino);
+    if (!LerProjetos(&projetos)) {
+        int erro = errno;
+        MudarDiretorio(destino);
+        errno = erro;
+        Erro("também não foi possível ler os projetos registrados: %s.", MotivoGuardado());
+        return -1;
+    }
+    projeto = AcharProjeto(&projetos, destino);
+    if (!projeto) {
+        resultado = MudarDiretorio(destino);
+    } else if (PastaSumiu(projeto->caminho)) {
+        char *caminho = ParaMostrar(projeto->caminho);
+        Erro("o projeto “%s” estava em “%s”, mas essa pasta não existe mais. "
+             "Se quiser, traga de novo com get.", destino, caminho);
+        free(caminho);
+    } else {
+        resultado = MudarDiretorio(projeto->caminho);
+    }
+    LiberarProjetos(&projetos);
+    return resultado;
+}
+
 int index_cd(char **args) {
     char antes[PATH_MAX], depois[PATH_MAX];
     const char *destino = args[1];
@@ -108,7 +143,7 @@ int index_cd(char **args) {
     }
 
     bool tem_antes = ObterDiretorioAtual(antes, sizeof(antes));
-    if (MudarDiretorio(destino) != 0)
+    if (EntrarNaPasta(destino) != 0)
         return EX_ERRO;
     if (tem_antes)
         setenv("OLDPWD", antes, 1);
