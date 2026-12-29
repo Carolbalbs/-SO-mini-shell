@@ -1,293 +1,116 @@
-# 🐚 Projeto Shell em C 
-## Acesse o link da documentação [clicando_aqui](https://carolbalbs.github.io/-SO-mini-shell/)
+# `liga` — o terminal do Pack da Liga
 
-## Como Compilar e Rod
+Terminal em C para grupos universitários. Abre uma sessão com comandos próprios e continua
+rodando os programas do computador, como `ls` e `git`. Nasceu do mini-shell deste repositório
+([documentação do projeto original](https://carolbalbs.github.io/-SO-mini-shell/)).
 
-Certifique-se de ter o `gcc` (GNU Compiler Collection) instalado em seu sistema. Em sistemas baseados em Debian/Ubuntu, você pode instalá-lo com:
+## Compilar
+
+Precisa de um compilador C e do `make`. No Debian, no Ubuntu e no WSL:
 
 ```bash
-sudo apt-get update
 sudo apt-get install build-essential
 ```
 
-Após a instalação do `gcc`, navegue até o diretório onde os arquivos-fonte (`index.c`, `utils.c`, `builtin.c`, `index.h`) estão localizados e execute o seguinte comando para compilar:
+Na raiz do repositório:
 
 ```bash
-gcc -o mini_shell index.c utils.c builtin.c -I.
+make
 ```
 
-Este comando criará um executável chamado `mini_shell` no diretório atual.
+Isso cria o executável `liga` na mesma pasta. Nada é instalado no computador.
 
-Para rodar o mini-shell, basta executar o binário:
+## Usar
 
 ```bash
-./mini_shell
+./liga
 ```
 
-O shell exibirá um prompt interativo (`🐚/caminho/atual🐚$>`) onde você poderá digitar comandos.
+A sessão abre com um banner e mostra a pasta atual: `liga ~/projetos $`.
 
-## 📘 Introdução
+| Comando | O que faz |
+|---|---|
+| `help` | lista os comandos |
+| `cd pasta` | entra na pasta; `cd ..` sobe, `cd -` volta para a anterior, `cd` ou `cd ~` vai para a pasta pessoal |
+| `clear` | limpa a tela |
+| `exit` | sai |
 
-Este projeto implementa um shell básico em linguagem C, dividido em módulos, cada um com responsabilidades específicas:
+Os comandos marcados com `*` no `help` ainda não estão disponíveis.
 
-- `index.h`: Arquivo de cabeçalho com definições globais, macros e protótipos.
-- `utils.c`: Funções auxiliares e wrappers (empacotadores) de chamadas de sistema.
-- `builtin.c`: Comandos internos do shell (`echo`, `env`, `exit`).
-- `index.c`: Loop principal do shell (REPL).
+| Tecla | O que faz |
+|---|---|
+| ↑ ↓ | percorre os comandos já digitados, também os de sessões anteriores |
+| Tab | completa comandos e caminhos; com várias opções, cada Tab mostra a próxima |
+| Ctrl+C | cancela o programa em execução ou descarta a linha |
+| Ctrl+L | limpa a tela |
+| Ctrl+D | sai, com a linha vazia |
 
----
+**Nomes com espaço** vão entre aspas, simples ou duplas: `cd "Guia de Coleta"`. O Tab põe as
+aspas sozinho. A barra invertida também serve: `cd Guia\ de\ Coleta`.
 
-## 🎯 Objetivo
+**De fora da sessão**, os mesmos comandos funcionam direto: `./liga help`. O `cd` é a exceção,
+porque um programa não consegue mudar a pasta do terminal que o chamou.
 
-Descrever a funcionalidade de cada arquivo, suas interações e sua contribuição para a construção de um shell funcional com:
+| Código de saída | Significado |
+|---|---|
+| 0 | deu certo |
+| 1 ou 2 | o comando falhou, ou foi digitado errado |
+| 69 | comando ainda não disponível |
+| 126 | sem permissão para executar |
+| 127 | comando inexistente |
+| 128 + n | o programa parou pelo sinal n (Ctrl+C dá 130) |
 
-- Comandos internos
-- Execução de programas externos
-- Prompt colorido
-- Animação de saída
-- Tratamento básico de erros
+Num programa do computador, o código é o do próprio programa.
 
----
+**Ainda não funcionam:** `|`, `>`, `<` e `&` (o terminal avisa e não executa a linha),
+`*.md`, variáveis como `$X`, e scripts.
 
-## 🗂️ Estrutura dos Arquivos
+## Histórico
 
-### `index.h` — Cabeçalho Principal
+Os comandos digitados na sessão ficam em `~/.liga/historico`, um por linha, até 1000. Só a sua
+conta do computador pode ler o arquivo. O que roda de fora da sessão, como `./liga help`, não
+entra.
 
-#### 🔸 Definições e Códigos de Saída
+**Comando com senha:** comece a linha com um espaço. Ela não vai para o arquivo, mas a seta para
+cima ainda a mostra até a sessão fechar.
 
-```c
-#define EX_OK         0   // Execução normal
-#define EX_OSERR     71   // Erro no sistema operacional
-#define EX_UNAVAILABLE 69 // Recurso necessário indisponível
+**Apagar tudo:** feche as sessões abertas e, no terminal do computador, rode:
+
+```bash
+rm ~/.liga/historico
 ```
 
-#### 🔸 Bibliotecas Importadas
+Para tirar só uma linha, abra o arquivo num editor de texto e apague a linha.
 
-```c
-Inclui bibliotecas padrão e POSIX: stdio.h, stdlib.h, unistd.h, string.h, stdbool.h, sys/wait.h, errno.h.
-    '<stdio.h>' Funções para entrada e saída padrão
-    '<stdlib.h>' Funções para gerenciamento de memória, conversões, controle de execução, etc.
-    '<unistd.h>' Funções para operações de sistema
-    '<string.h>' Funções para manipulação de strings e blocos de memória.
-    '<stdbool.h>' Suporte ao tipo bool
-    '<sys/wait.h>' Funções e macros para esperar o término de processos filhos.
-    '<errno.h>' Variável global errno e definições de códigos de erro do sistema.
+Se o arquivo não puder ser lido ou gravado, a sessão avisa uma vez e segue normalmente.
+
+## Testar
+
+```bash
+make test
 ```
 
-#### 🔸 Macros Definidas
-
-```c
-#define AMARELO    "\033[1;33m"
-#define VERDE      "\033[1;32m"
-#define CIANO      "\033[1;36m"
-#define VERMELHO   "\033[1;31m"
-#define RST        "\033[0m"
-#define imprimir(...) printf(__VA_ARGS__)
-#define DELIMITADORES "\n\t \v\f\r"
-#define INDEX_FILHO 0 (para identificar o processo filho após um 'fork()')
-```
-
-#### 🔸 Define a estrutura 't_comando_integrado' para mapear nomes de comandos internos às suas funções correspondentes.
-
-#### 🔸 Protótipos de Funções
-
-```c
-Comandos internos (não criam processos filhos):
-
-'index_eco' - Implementa o comando echo, que imprime os argumentos na tela.
-'index_ambiente' - Implementa o comando env, que exibe todas as variáveis de ambiente do sistema.
-'index_sair' - Implementa o comando exit, que finaliza o shell.
-
-Entrada:
-
-'ler_linha' - Lê uma linha do terminal (baixo nível com read)
-'ler_linha_entrada' - Mostra o prompt + chama ler_linha()
-'dividir_linha' - Divide a linha em tokens (comandos e argumentos)
-
-Execução:
-
-'CriarProcesso' - Cria um novo processo (via fork()) e encerra se falhar.
-'ExecutarComando' - Executa o comando no processo filho (execvp()) que encerra o programa caso o comando não seja encontrado.
-'EsperarProcesso' - Espera o término de um processo filho (wait()), captura e retorna o status de saída do processo filho.
-'EsperarProcessoEspecifico' - Espera um filho específico (waitpid())
-
-Utilitários:
-
-'ObterDiretorioAtual' - Obter o caminho absoluto do diretório atual
-'AlocarMemoria' - Alocar memória com malloc() com segurança
-'Realocar' - Redimensionar blocos de memória com realloc() de forma segura
-'imprimir_banner' - Exibir arte ASCII colorida no início do shell
-'carregamentoAnimado' - Mostrar uma animação visual divertida ao encerrar o shell '(exit)'
-```
-
-### `utils.c` - Funções Auxiliares e Wrappers
-
-#### 🔸 Gerenciamento de diretório:
-
-```c
-'ObterDiretorioAtual(char *buf, size_t tamanho)':
-
-Usa 'getcwd()' para obter o caminho atual. Exibe erro com 'perror' se falhar.
-```
-
-#### 🔸 Gerenciamento de memória:
-
-```c
-'AlocarMemoria(size_t tamanho)':
-
-Wrapper para 'malloc()' com verificação de erro.
-
-'Realocar(void *ptr, size_t tamanho)':
-
-Wrapper para 'realloc()' com verificação de erro.
-```
-
-#### 🔸 Processos:
-
-```c
-'CriarProcesso()':
-
-Wrapper para 'fork()', encerra se falhar.
-
-'ExecutarComando()':
-
-Wrapper para 'execvp()' que encerra o programa caso o comando não seja encontrado.
-
-'EsperarProcesso()':
-
-Wrapper para 'wait()', captura e retorna o status de saída do processo filho.
-```
-
-#### 🔸 Interface:
-
-```c
-'imprimir_banner()':
-
-Exibe uma arte em ASCII no início do shell.
-
-'carregamentoAnimado()':
-
-Mostra uma animação com "=", simulando carregamento antes de encerrar o shell.
-```
-
-### `builtin.c` - Comandos Internos
-
-#### 🔸 'index_sair(char **args)'
-
-```c
-Comando interno 'exit'.
-
-Ignora argumentos.
-
-Chama 'carregamentoAnimado()' e encerra com 'exit(EXIT_SUCCESS)'.
-```
-
-#### 🔸 'index_ambiente(char **args)'
-
-```c
-Comando interno 'env'.
-
-Itera sobre 'environ' e imprime cada variável de ambiente.
-
-Retorna 1 se 'environ' for NULL.
-```
-
-#### 🔸 'index_eco(char **args)'
-
-```c
-Comando interno 'echo'.
-
-Suporta opção '-n' para não imprimir nova linha.
-
-Imprime argumentos separados por espaço, a partir de 'args[1]' ou 'args[2]' (se '-n' estiver presente).
-```
-
-#### 🔸 'ler_linha(int fd)'
-
-```c
-Função auxiliar para ler linha de entrada usando 'read()' caractere por caractere.
-
-Lida com realocação dinâmica do buffer.
-
-Retorna string terminada com '\0'.
-```
-
-### `index.c` - Lógica Principal (REPL)
-
-#### 🔸 Variável global:
-
-```c
-'int status': guarda o código de saída do último comando.
-
-'comandos_integrados[]'
-
-Lista de comandos internos: 'echo', 'env', 'exit'.
-```
-
-#### 🔸 Funções principais:
-
-```c
-'executar_comando(char **args)':
-
-Cria processo com 'CriarProcesso()' e executa comando externo.
-
-'executar_comando_integrado(char **args)':
-
-Verifica se o comando é interno. Se for, executa; caso contrário, chama 'executar_comando()'.
-
-'dividir_linha(char *linha)':
-
-Tokeniza a linha de entrada com 'strtok()' usando delimitadores definidos.
-
-'ler_linha_entrada()':
-
-Exibe prompt com diretório atual e chama 'ler_linha(STDIN_FILENO)' para ler entrada.
-```
-
-#### 🔸 'main()'
-
-```c
-Exibe banner.
-
-Executa ciclo REPL:
-
-Lê a linha
-
-Divide em tokens
-
-Executa o comando (interno ou externo)
-
-Libera memória
-```
-
-### Exemplos de Compilação e Execução
-
-#### 🔸 Compilação:
-
-gcc -Wall -Wextra -Werror index.c utils.c builtin.c -o minishell
-
-#### 🔸 Execução:
-
-./minishell
-
-#### 🔸 Exemplos de uso:
-
-echo Olá mundo
-echo -n sem quebra
-env
-ls -l
-exit
-
-### ⚠️ Limitações Conhecidas
-
-Não suporta redirecionamento (>, <, >>, 2>, etc.)
-
-Não interpreta pipes (|) entre comandos
-
-Não suporta variáveis de ambiente (como echo $PATH)
-
-Sem histórico de comandos
-
-Não trata sinais (como Ctrl+C)
-
-A tokenização é básica e não reconhece aspas corretamente em todos os casos
+Precisa do Python 3.9 ou mais novo, sem pacotes extras. Os testes de teclas usam um pseudoterminal.
+
+## Trocar a palavra reservada
+
+A palavra `liga` está definida só em [`script/palavra.h`](script/palavra.h). Troque ali e rode
+`make`: banner, prompt, ajuda, erros e o nome do executável mudam juntos.
+
+## Código
+
+| Arquivo | O que tem |
+|---|---|
+| `script/palavra.h` | a palavra reservada |
+| `script/index.c` | a tabela `comandos_integrados[]`, a sessão e o `main` |
+| `script/builtin.c` | os comandos internos |
+| `script/entrada.c` | leitura da linha, aspas e símbolos |
+| `script/completar.c` | a tecla Tab |
+| `script/historico.c` | o histórico guardado entre sessões |
+| `script/sugestao.c` | o comando mais parecido |
+| `script/banner.c` | banner e animação de saída |
+| `script/utils.c` | cores, erros, pastas, sinais e processos |
+| `script/linenoise/` | biblioteca de edição de linha, com licença própria ([detalhes](script/linenoise/LEIAME.md)) |
+
+Para criar um comando, escreva a função em `builtin.c` e ponha uma linha em
+`comandos_integrados[]`: ajuda, Tab e sugestões leem dessa tabela.

@@ -7,21 +7,19 @@ sudo apt-get update
 sudo apt-get install build-essential
 ```
 
-Após a instalação do `gcc`, navegue até o diretório onde os arquivos-fonte (`index.c`, `utils.c`, `builtin.c`, `index.h`) estão localizados e execute o seguinte comando para compilar:
+Após a instalação do `gcc`, vá até a raiz do repositório e compile:
 
 ```bash
-gcc -o mini_shell index.c utils.c builtin.c -I.
+make
 ```
 
-Este comando criará um executável chamado `mini_shell` no diretório atual.
-
-Para rodar o mini-shell, basta executar o binário:
+Este comando criará um executável chamado `liga` no diretório atual. Para abrir a sessão:
 
 ```bash
-./mini_shell
+./liga
 ```
 
-O shell exibirá um prompt interativo (`🐚/caminho/atual🐚$>`) onde você poderá digitar comandos.
+O prompt mostra a pasta atual (`liga ~/projetos $`). Digite `help` para ver os comandos.
 
 
 ## Vídeo Curto Demonstrando o Uso do Shell
