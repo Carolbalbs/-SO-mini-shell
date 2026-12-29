@@ -190,6 +190,7 @@ static int Sessao(void) {
         IgnorarSinais();
         PrepararTab();
         imprimir_banner();
+        CarregarHistorico();
     }
 
     while (true) {

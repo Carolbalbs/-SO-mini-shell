@@ -86,6 +86,10 @@ void        LiberarArgumentos(char **args);
 /* completar.c: tecla Tab */
 void    PrepararTab(void);
 
+/* historico.c: histórico guardado entre sessões */
+void    CarregarHistorico(void);
+void    GuardarNoHistorico(const char *linha);
+
 /* sugestao.c: comando parecido */
 const char *ComandoParecido(const char *digitado);
 

@@ -8,6 +8,7 @@ import fcntl
 import os
 import pty
 import re
+import resource
 import select
 import shutil
 import signal
@@ -59,12 +60,14 @@ class Base(unittest.TestCase):
 class Terminal:
     """Sessão aberta num pseudoterminal."""
 
-    def __init__(self, teste, colunas=100, binario=BIN):
+    def __init__(self, teste, colunas=100, binario=BIN, preparar=None):
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             # antes de abrir: o programa lê o tamanho da janela logo no começo
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, colunas, 0, 0))
             os.chdir(teste.casa)
+            if preparar:
+                preparar()
             os.execve(binario, [str(binario)], teste.env)
         self.tudo = ""
         self.novo = ""
@@ -505,6 +508,159 @@ class Teclas(Base):
         time.sleep(0.3)
         t.teclas("echo adiantado\r")
         t.ate("\nadiantado\r\n")
+
+
+class Historico(Base):
+    def setUp(self):
+        super().setUp()
+        self.pasta = Path(self.casa, f".{PALAVRA}")
+        self.arquivo = self.pasta / "historico"
+
+    def abrir(self, **opcoes):
+        t = Terminal(self, **opcoes)
+        t.prompt()
+        return t
+
+    def guardar(self, texto):
+        self.pasta.mkdir(exist_ok=True)
+        self.arquivo.write_text(texto)
+
+    def guardadas(self):
+        return self.arquivo.read_text().splitlines()
+
+    def test_continua_depois_de_fechar(self):
+        t = self.abrir()
+        t.comando("echo um")
+        t.comando("echo dois")
+        t.teclas(CTRL_D)
+        t.esperar_sair()
+        t = self.abrir()
+        self.assertEqual(t.comando(CIMA + CIMA), "um")
+
+    def test_grava_a_cada_comando(self):
+        t = self.abrir()
+        t.comando("echo um")
+        self.assertEqual(self.guardadas(), ["echo um"])
+        # gravado antes de o programa terminar; terminal fechado à força
+        t.teclas("sh -c 'echo rodando; sleep 5'\r")
+        t.ate("\nrodando\r\n")
+        os.kill(t.pid, signal.SIGKILL)
+        t.esperar_sair()
+        self.assertEqual(self.guardadas(), ["echo um", "sh -c 'echo rodando; sleep 5'"])
+
+    def test_permissoes_com_qualquer_umask(self):
+        for mascara in (0o000, 0o022, 0o777):
+            with self.subTest(umask=oct(mascara)):
+                shutil.rmtree(self.pasta, ignore_errors=True)
+                t = self.abrir(preparar=lambda: os.umask(mascara))
+                t.comando("echo um")
+                self.assertEqual(self.pasta.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(self.arquivo.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(self.guardadas(), ["echo um"])
+
+    def test_permissao_ao_cortar(self):
+        self.guardar("".join(f"echo {i}\n" for i in range(1000)))
+        self.arquivo.chmod(0o644)
+        self.abrir(preparar=lambda: os.umask(0)).comando("echo novo")
+        self.assertEqual(self.arquivo.stat().st_mode & 0o777, 0o600)
+
+    def test_limite_de_1000(self):
+        self.guardar("".join(f"echo {i}\n" for i in range(999)))
+        t = self.abrir()
+        t.comando("echo a")
+        self.assertEqual((len(self.guardadas()), self.guardadas()[0]), (1000, "echo 0"))
+        t.comando("echo b")
+        linhas = self.guardadas()
+        self.assertEqual((len(linhas), linhas[0], linhas[-2:]),
+                         (1000, "echo 1", ["echo a", "echo b"]))
+        self.assertEqual(os.listdir(self.pasta), ["historico"])
+
+    def test_espaco_no_comeco_nao_vai_para_o_arquivo(self):
+        t = self.abrir()
+        t.comando("echo um")
+        self.assertEqual(t.comando(" echo segredo"), "segredo")
+        self.assertEqual(self.guardadas(), ["echo um"])
+
+    def test_duas_sessoes_somam(self):
+        a, b = self.abrir(), self.abrir()
+        a.comando("echo a1")
+        b.comando("echo b1")
+        a.comando("echo a2")
+        for t in (a, b):
+            t.teclas(CTRL_D)
+            t.esperar_sair()
+        self.assertEqual(self.guardadas(), ["echo a1", "echo b1", "echo a2"])
+
+    def test_varias_sessoes_ao_mesmo_tempo_no_limite(self):
+        # todas cortam o arquivo a cada comando: o pior caso para perder linha
+        self.guardar("".join(f"echo {i}\n" for i in range(1000)))
+        sessoes = [self.abrir() for _ in range(4)]
+        for i in range(15):
+            for n, t in enumerate(sessoes):
+                t.teclas(f"echo s{n}-{i}\r")
+        for n, t in enumerate(sessoes):
+            # com \n antes: é a saída do comando, não o eco do que foi digitado
+            t.ate(f"\ns{n}-14\r\n")
+        linhas = self.guardadas()
+        self.assertEqual(len(linhas), 1000)
+        for n in range(4):
+            self.assertEqual([l for l in linhas if l.startswith(f"echo s{n}-")],
+                             [f"echo s{n}-{i}" for i in range(15)])
+
+    def conferir_um_aviso(self, t):
+        self.assertEqual(sem_cores(t.comando("echo viva")).splitlines()[-1], "viva")
+        self.assertEqual(t.comando("echo segue"), "segue")
+        self.assertEqual(t.comando(CIMA), "segue")
+        self.assertEqual(sem_cores(t.tudo).count("não será guardado"), 1)
+
+    def test_sem_home(self):
+        del self.env["HOME"]
+        self.conferir_um_aviso(self.abrir())
+        self.assertEqual(os.listdir(self.casa), [])
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignora permissões")
+    def test_sem_permissao(self):
+        self.guardar("echo antigo\n")
+        with self.subTest("arquivo que não dá para ler"):
+            self.arquivo.chmod(0)
+            self.conferir_um_aviso(self.abrir())
+        self.arquivo.unlink()
+        self.pasta.rmdir()
+        with self.subTest("pasta pessoal sem escrita"):
+            os.chmod(self.casa, 0o500)
+            self.addCleanup(os.chmod, self.casa, 0o700)
+            self.conferir_um_aviso(self.abrir())
+
+    def test_caminho_ocupado(self):
+        self.pasta.touch()
+        self.conferir_um_aviso(self.abrir())
+        self.pasta.unlink()
+        self.pasta.mkdir()
+        os.mkfifo(self.arquivo)
+        self.conferir_um_aviso(self.abrir())
+
+    def test_disco_cheio_nao_estraga_o_que_havia(self):
+        # limite de tamanho de arquivo: a gravação falha no meio, como sem espaço
+        def limitar(n):
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (n, n))
+        for texto in ("echo antigo\n", "".join(f"echo {i}\n" for i in range(1000))):
+            self.guardar(texto)
+            self.conferir_um_aviso(self.abrir(preparar=lambda: limitar(len(texto) + 3)
+                                              if len(texto) < 99 else limitar(50)))
+            self.assertEqual(self.arquivo.read_text(), texto)
+            self.assertEqual(os.listdir(self.pasta), ["historico"])
+
+    def test_so_a_sessao_interativa_guarda(self):
+        self.direto("help")
+        self.linhas("echo um", "help")
+        self.assertFalse(self.pasta.exists())
+
+    def test_colagem_e_fim_sem_quebra(self):
+        self.guardar("echo antigo")
+        self.abrir().comando("\x1b[200~echo um\necho dois\x1b[201~")
+        self.assertEqual(self.arquivo.read_bytes(), b"echo antigo\necho um\recho dois\n")
+        self.assertEqual(self.abrir().comando(CIMA), "um\ndois")
 
 
 def nomes(suite):

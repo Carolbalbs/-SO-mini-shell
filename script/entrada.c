@@ -49,7 +49,7 @@ char *LerLinhaEditavel(const char *prompt) {
         ultimo_status = EX_SINAL + 2; /* Ctrl+C: descarta e recomeça */
     }
     if (linha[strspn(linha, " \t\r\n")])
-        linenoiseHistoryAdd(linha);
+        GuardarNoHistorico(linha);
     return linha;
 }
 
